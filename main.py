@@ -11,6 +11,7 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     InlineKeyboardButton,
@@ -30,6 +31,9 @@ ADMIN_ID = 1218438551
 
 # 🔗 Публічне CSV-посилання на Google Таблицю Дайджесту
 GOOGLE_SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQX4VVekM7ZCLhwk1HRuUXPVCK0L5uQgmulQd60j3skRWuZe43cICCCJy-nw8uRREW4X-IecsWZ2APN/pub?gid=0&single=true&output=csv"
+
+# 🔗 Публічне CSV-посилання на аркуш зі статистикою / користувачами (для перманентної розсилки)
+USERS_SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQX4VVekM7ZCLhwk1HRuUXPVCK0L5uQgmulQd60j3skRWuZe43cICCCJy-nw8uRREW4X-IecsWZ2APN/pub?gid=1278979840&single=true&output=csv"
 
 # 🔗 Посилання на Політику конфіденційності (замініть на посилання на файл після затвердження)
 PRIVACY_POLICY_URL = "https://dtkr.com.ua"
@@ -127,7 +131,7 @@ async def send_long_message(
     current_part = ""
     for block in text.split("\n\n"):
         if len(current_part) + len(block) + 2 <= max_len:
-            current_part += (block + "\n\n")
+            current_part += block + "\n\n"
         else:
             if current_part:
                 parts.append(current_part.strip())
@@ -143,6 +147,35 @@ async def send_long_message(
         else:
             await target_message.answer(part, disable_web_page_preview=True)
             await asyncio.sleep(0.2)
+
+
+async def fetch_all_user_ids() -> set[int]:
+    """Збирає унікальні user_id із поточної пам'яті та опублікованого CSV-аркуша статистики."""
+    all_ids = set(users_db)
+
+    if not USERS_SHEET_CSV_URL:
+        return all_ids
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(USERS_SHEET_CSV_URL) as response:
+                if response.status != 200:
+                    logging.warning(
+                        f"Не вдалося завантажити CSV користувачів: HTTP {response.status}"
+                    )
+                    return all_ids
+                content = await response.text(encoding="utf-8")
+
+        reader = csv.DictReader(io.StringIO(content))
+        for row in reader:
+            raw_id = (row.get("user_id") or "").strip()
+            if raw_id.isdigit():
+                all_ids.add(int(raw_id))
+    except Exception as e:
+        logging.error(f"Помилка читання user_id з Google Таблиці: {e}")
+
+    return all_ids
 
 
 # ==========================================
@@ -293,10 +326,12 @@ async def about_handler(message: types.Message):
 @dp.message(Command("stats"))
 async def stats_handler(message: types.Message):
     if message.from_user.id == ADMIN_ID:
+        all_users = await fetch_all_user_ids()
         await message.answer(
-            f"📊 <b>Поточна статистика сесії:</b>\n\n"
-            f"Активних користувачів у пам'яті: <b>{len(users_db)}</b>\n\n"
-            f"💡 <i>Повну статистику унікальних користувачів та кліків по кнопках дивіться у вашій Google Таблиці (аркуш «Відповіді на форму 1»).</i>"
+            f"📊 <b>Статистика користувачів:</b>\n\n"
+            f"Унікальних користувачів у базі (таблиця + сесія): <b>{len(all_users)}</b>\n"
+            f"Активних у поточній сесії пам'яті: <b>{len(users_db)}</b>\n\n"
+            f"💡 <i>Детальну аналітику по кнопках та датах дивіться у вашій Google Таблиці.</i>"
         )
     else:
         await message.answer("⚠️ Ця команда доступна лише адміністратору.")
@@ -319,24 +354,41 @@ async def broadcast_handler(message: types.Message, command: CommandObject):
         )
         return
 
-    if not users_db:
-        await message.answer("⚠️ База активної сесії порожня.")
+    recipients = await fetch_all_user_ids()
+
+    if not recipients:
+        await message.answer("⚠️ База отримувачів наразі порожня.")
         return
 
     status_msg = await message.answer(
-        f"🚀 Розпочинаю розсилку для {len(users_db)} користувачів..."
+        f"🚀 Розпочинаю розсилку для {len(recipients)} користувачів..."
     )
 
     successful = 0
     failed = 0
 
-    for user_id in list(users_db):
+    for user_id in recipients:
         try:
             await bot.send_message(
                 user_id, escape(text_to_send), disable_web_page_preview=True
             )
             successful += 1
             await asyncio.sleep(0.05)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 0.5)
+            try:
+                await bot.send_message(
+                    user_id,
+                    escape(text_to_send),
+                    disable_web_page_preview=True,
+                )
+                successful += 1
+            except Exception as retry_err:
+                logging.error(f"Повторна спроба для {user_id} не вдалася: {retry_err}")
+                failed += 1
+        except TelegramForbiddenError:
+            logging.info(f"Користувач {user_id} заблокував бота.")
+            failed += 1
         except Exception as e:
             logging.error(f"Не вдалося надіслати {user_id}: {e}")
             failed += 1
